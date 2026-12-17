@@ -1,5 +1,11 @@
 ---
+import { readFileSync } from 'node:fs';
 import Layout from '../layouts/Layout.astro';
+
+// The release script appends each release to the appcast, so the last one is the latest.
+const appcast = readFileSync('../appcast.xml', 'utf8');
+const version = [...appcast.matchAll(/sparkle:shortVersionString="([^"]+)"/g)].at(-1)?.[1];
+if (!version) throw new Error('No release found in appcast.xml');
 ---
 
 <Layout title="WorkerWidget — Cloudflare build monitor for macOS">
@@ -12,7 +18,7 @@ import Layout from '../layouts/Layout.astro';
         <div class="menubar-dropdown-menu">
           <a href="https://github.com/lloydhumphreys/cf-worker-widget/releases/latest" target="_blank" class="menubar-dropdown-item">Download WorkerWidget</a>
           <a href="https://github.com/lloydhumphreys/cf-worker-widget" target="_blank" class="menubar-dropdown-item">Open GitHub</a>
-          <a href="https://github.com/lloydhumphreys/cf-worker-widget/blob/main/LICENSE" target="_blank" class="menubar-dropdown-item"><span>License</span><span class="menubar-shortcut">&#8984;I</span></a>
+          <a href="https://github.com/lloydhumphreys/cf-worker-widget?tab=MIT-1-ov-file" target="_blank" class="menubar-dropdown-item"><span>License</span><span class="menubar-shortcut">&#8984;I</span></a>
           <div class="menubar-dropdown-divider"></div>
           <button class="menubar-dropdown-item" id="menu-quit">Quit</button>
         </div>
@@ -63,14 +69,11 @@ import Layout from '../layouts/Layout.astro';
             Download for macOS
           </a>
           <a href="https://github.com/lloydhumphreys/cf-worker-widget" class="btn btn-secondary">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M17 7.82959L18.6965 9.35641C20.239 10.7447 21.0103 11.4389 21.0103 12.3296C21.0103 13.2203 20.239 13.9145 18.6965 15.3028L17 16.8296"/><path d="M13.9868 5L12 12.4149L10.0132 19.8297"/><path d="M7.00005 7.82959L5.30358 9.35641C3.76102 10.7447 2.98975 11.4389 2.98975 12.3296C2.98975 13.2203 3.76102 13.9145 5.30358 15.3028L7.00005 16.8296"/></svg>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
             View on GitHub
           </a>
         </div>
-        <div class="install-brew">
-          <span class="label">or install with Homebrew</span>
-          <code>brew install --cask workerwidget</code>
-        </div>
+        <p class="version">v{version}</p>
       </div>
     </section>
 
@@ -109,7 +112,7 @@ import Layout from '../layouts/Layout.astro';
         <div class="faq-list">
           <details>
             <summary>What API permissions does my token need?</summary>
-            <p>Your Cloudflare API token needs <strong>Workers Scripts: Read</strong>, <strong>Workers Builds Configuration: Read</strong> (for Workers with GitHub integration), and <strong>Pages: Read</strong>.</p>
+            <p>Your Cloudflare API token needs <strong>Workers Scripts: Read</strong>, <strong>Workers Builds Configuration: Edit</strong> (for Workers with GitHub integration), and <strong>Pages: Edit</strong>.</p>
           </details>
           <details>
             <summary>Is my API token stored securely?</summary>
@@ -139,7 +142,7 @@ import Layout from '../layouts/Layout.astro';
     <footer>
       <div class="container">
         <p>
-          <a href="https://github.com/lloydhumphreys/cf-worker-widget/blob/main/LICENSE.md">MIT License</a> &middot;
+          <a href="https://github.com/lloydhumphreys/cf-worker-widget?tab=MIT-1-ov-file">MIT License</a> &middot;
           <a href="https://github.com/lloydhumphreys/cf-worker-widget">GitHub</a> &middot;
           <a href="https://github.com/lloydhumphreys/cf-worker-widget/releases">Releases</a> &middot;
           Built by <a href="https://lloydhumphreys.com">@Lloyd</a>
@@ -193,7 +196,7 @@ import Layout from '../layouts/Layout.astro';
     gap: 12px;
     justify-content: center;
     flex-wrap: wrap;
-    margin-bottom: 24px;
+    margin-bottom: 16px;
   }
 
   .btn {
@@ -228,29 +231,9 @@ import Layout from '../layouts/Layout.astro';
     transform: translateY(-1px);
   }
 
-  .install-brew {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .install-brew .label {
-    font-size: 0.8rem;
+  .version {
+    font-size: 0.85rem;
     color: #737373;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-  }
-
-  .install-brew code {
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    padding: 10px 20px;
-    border-radius: 8px;
-    font-size: 0.9rem;
-    color: #fb923c;
-    font-family: 'SF Mono', 'Fira Code', monospace;
-    user-select: all;
   }
 
   /* Features */
