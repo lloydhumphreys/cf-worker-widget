@@ -16,7 +16,6 @@ struct DebugSettingsView: View {
                         DebugValueRow(label: "Builds in memory", value: "\(dataManager.buildHistory.count)")
                         DebugValueRow(label: "Last refresh started", value: formatTimestamp(dataManager.lastRefreshStartedAt))
                         DebugValueRow(label: "Last refresh succeeded", value: formatTimestamp(dataManager.lastSuccessfulRefreshAt))
-                        DebugValueRow(label: "Auto refresh", value: dataManager.autoRefreshEnabled ? "Enabled" : "Paused")
                         DebugValueRow(label: "Selected account", value: dataManager.workersViewModel.selectedAccountId ?? "None")
                         DebugValueRow(label: "Visible workers", value: "\(dataManager.workersViewModel.workers.filter(\.isVisible).count)")
                         DebugValueRow(label: "Visible Pages", value: "\(dataManager.workersViewModel.pagesProjects.filter(\.isVisible).count)")

@@ -13,8 +13,9 @@ struct PagesProject: Identifiable, Codable {
     }
 }
 
-struct PagesProjectsResponse: Codable {
+struct PagesProjectsResponse: Codable, PaginatedResponse {
     let result: [PagesProject]
     let success: Bool
     let errors: [APIError]
-} 
+    let result_info: ResultInfo?
+}

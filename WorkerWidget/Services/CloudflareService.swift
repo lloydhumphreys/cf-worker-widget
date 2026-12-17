@@ -17,8 +17,17 @@ class CloudflareService {
         let config = URLSessionConfiguration.default
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
+        // A menu bar popover shouldn't hang on a stalled connection.
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 60
         return URLSession(configuration: config)
     }()
+
+    /// URLError codes worth retrying — transient connectivity blips, not hard failures.
+    private static let retryableURLErrorCodes: Set<URLError.Code> = [
+        .timedOut, .networkConnectionLost, .notConnectedToInternet,
+        .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed
+    ]
 
     private func getApiKey() throws -> String {
         if let cached = cachedApiKey {
@@ -44,65 +53,22 @@ class CloudflareService {
     private init() {}
     
     func fetchAccounts() async throws -> [CFAccount] {
-        let apiKey = try getApiKey()
-        let url = URL(string: "\(baseURL)/accounts")!
-        var request = URLRequest(url: url)
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        
-        let (data, response) = try await session.data(for: request)
-        
-        guard let httpResponse = response as? HTTPURLResponse else {
-            DiagnosticsManager.shared.log(.error, category: "cloudflare", message: "Accounts request returned a non-HTTP response")
-            throw CloudflareError.invalidResponse
-        }
-        
-        if httpResponse.statusCode != 200 {
-            DiagnosticsManager.shared.log(
-                .error,
-                category: "cloudflare",
-                message: "Accounts request failed",
-                metadata: ["statusCode": "\(httpResponse.statusCode)"]
-            )
-            throw CloudflareError.httpError(statusCode: httpResponse.statusCode)
-        }
-        
-        let accountsResponse = try JSONDecoder().decode(AccountsResponse.self, from: data)
-        if !accountsResponse.success {
-            DiagnosticsManager.shared.log(
-                .error,
-                category: "cloudflare",
-                message: "Cloudflare accounts API returned an error",
-                metadata: ["errors": accountsResponse.errors.map(\.message).joined(separator: " | ")]
-            )
-            throw CloudflareError.apiError(accountsResponse.errors)
-        }
-        return accountsResponse.result
+        try await fetchAllPages(
+            path: "/accounts",
+            as: AccountsResponse.self,
+            errorContext: "Accounts API"
+        )
     }
     
     func fetchWorkers(accountId: String) async throws -> [Worker] {
-        let apiKey = try getApiKey()
-        let url = URL(string: "\(baseURL)/accounts/\(accountId)/workers/scripts")!
-        var request = URLRequest(url: url)
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let (data, response) = try await session.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
-            throw responseError(for: url, response: response)
-        }
-        let decoder = createJSONDecoder()
-        let workersResponse = try decoder.decode(WorkersResponse.self, from: data)
-        if !workersResponse.success {
-            DiagnosticsManager.shared.log(
-                .error,
-                category: "cloudflare",
-                message: "Workers API returned an error",
-                metadata: ["accountId": accountId, "errors": workersResponse.errors.map(\.message).joined(separator: " | ")]
-            )
-            throw CloudflareError.apiError(workersResponse.errors)
-        }
+        let workers = try await fetchAllPages(
+            path: "/accounts/\(accountId)/workers/scripts",
+            as: WorkersResponse.self,
+            errorContext: "Workers API",
+            errorMetadata: ["accountId": accountId]
+        )
         // Set all workers to visible by default
-        return workersResponse.result.map { worker in
+        return workers.map { worker in
             var modifiedWorker = worker
             modifiedWorker.isVisible = true
             return modifiedWorker
@@ -110,27 +76,78 @@ class CloudflareService {
     }
 
     func fetchPagesProjects(accountId: String) async throws -> [PagesProject] {
+        try await fetchAllPages(
+            path: "/accounts/\(accountId)/pages/projects",
+            as: PagesProjectsResponse.self,
+            perPage: 10, // Pages rejects larger pages with error 8000024
+            errorContext: "Pages projects API",
+            errorMetadata: ["accountId": accountId]
+        )
+    }
+
+    /// Fetches every page of a Cloudflare list endpoint, looping until
+    /// `result_info.total_pages` is exhausted (bounded by `pageCap`). Builds URLs
+    /// with URLComponents so account/project path segments are encoded safely.
+    private func fetchAllPages<R: PaginatedResponse>(
+        path: String,
+        as type: R.Type,
+        perPage: Int = 50,
+        pageCap: Int = 20,
+        errorContext: String,
+        errorMetadata: [String: String] = [:]
+    ) async throws -> [R.Element] {
         let apiKey = try getApiKey()
-        let url = URL(string: "\(baseURL)/accounts/\(accountId)/pages/projects")!
-        var request = URLRequest(url: url)
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let (data, response) = try await session.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
-            throw responseError(for: url, response: response)
-        }
         let decoder = createJSONDecoder()
-        let projectsResponse = try decoder.decode(PagesProjectsResponse.self, from: data)
-        if !projectsResponse.success {
-            DiagnosticsManager.shared.log(
-                .error,
-                category: "cloudflare",
-                message: "Pages projects API returned an error",
-                metadata: ["accountId": accountId, "errors": projectsResponse.errors.map(\.message).joined(separator: " | ")]
-            )
-            throw CloudflareError.apiError(projectsResponse.errors)
+        var results: [R.Element] = []
+        var page = 1
+
+        while true {
+            guard var components = URLComponents(string: "\(baseURL)\(path)") else {
+                throw CloudflareError.invalidResponse
+            }
+            components.queryItems = (components.queryItems ?? []) + [
+                URLQueryItem(name: "page", value: "\(page)"),
+                URLQueryItem(name: "per_page", value: "\(perPage)")
+            ]
+            guard let url = components.url else { throw CloudflareError.invalidResponse }
+
+            var request = URLRequest(url: url)
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+            let (data, response) = try await performRequest(request)
+            guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
+                throw responseError(for: url, response: response)
+            }
+
+            let decoded = try decoder.decode(R.self, from: data)
+            guard decoded.success else {
+                DiagnosticsManager.shared.log(
+                    .error,
+                    category: "cloudflare",
+                    message: "\(errorContext) returned an error",
+                    metadata: errorMetadata.merging(["errors": decoded.errors.map(\.message).joined(separator: " | ")]) { current, _ in current }
+                )
+                throw CloudflareError.apiError(decoded.errors)
+            }
+
+            results.append(contentsOf: decoded.result)
+
+            let totalPages = decoded.result_info?.total_pages ?? 1
+            if page >= totalPages { break }
+            if page >= pageCap {
+                DiagnosticsManager.shared.log(
+                    .warning,
+                    category: "cloudflare",
+                    message: "\(errorContext) hit page cap; results may be truncated",
+                    metadata: ["pageCap": "\(pageCap)", "totalPages": "\(totalPages)"]
+                )
+                break
+            }
+            page += 1
         }
-        return projectsResponse.result
+
+        return results
     }
     
     
@@ -140,7 +157,7 @@ class CloudflareService {
         var request = URLRequest(url: url)
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await performRequest(request)
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             throw responseError(for: url, response: response)
         }
@@ -164,7 +181,7 @@ class CloudflareService {
         var request = URLRequest(url: url)
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await performRequest(request)
         
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             throw responseError(for: url, response: response)
@@ -187,11 +204,11 @@ class CloudflareService {
     
     func fetchWorkerBuilds(accountId: String, workerTag: String, limit: Int = 25) async throws -> [WorkerBuild] {
         let apiKey = try getApiKey()
-        let url = URL(string: "\(baseURL)/accounts/\(accountId)/builds/workers/\(workerTag)/builds")!
+        let url = URL(string: "\(baseURL)/accounts/\(accountId)/builds/workers/\(workerTag)/builds?per_page=\(limit)")!
         var request = URLRequest(url: url)
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await performRequest(request)
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             throw responseError(for: url, response: response)
         }
@@ -208,102 +225,171 @@ class CloudflareService {
         return Array(buildsResponse.result.prefix(limit))
     }
 
-    func fetchBuildHistoryForWorkers(_ workers: [Worker], accountId: String) async throws -> [BuildStatus] {
-        var buildStatuses: [BuildStatus] = []
+    /// The Worker's latest build or deployment. Throws when a lookup fails, so a
+    /// failed check is never reported as a status.
+    func fetchLatestStatus(for worker: Worker, accountId: String) async throws -> LatestStatus {
+        async let buildsResult = latestBuild(of: worker, accountId: accountId)
+        async let deploysResult = fetchWorkerDeployments(accountId: accountId, scriptName: worker.id, limit: 1)
 
-        for worker in workers where worker.isVisible {
-            do {
-                if let tag = worker.tag {
-                    // Fetch both Builds API and Deployments API concurrently
-                    async let buildsResult = fetchWorkerBuilds(accountId: accountId, workerTag: tag, limit: 1)
-                    async let deploysResult = fetchWorkerDeployments(accountId: accountId, scriptName: worker.id, limit: 1)
-
-                    let builds = (try? await buildsResult) ?? []
-                    let deployments = (try? await deploysResult) ?? []
-
-                    let latestBuild = builds.first?.toBuildStatus(workerName: worker.id)
-                    let latestDeploy = deployments.first?.toBuildStatus(workerName: worker.id)
-
-                    if let result = mostRecent(latestBuild, latestDeploy) {
-                        buildStatuses.append(result)
-                    } else {
-                        buildStatuses.append(worker.toBuildStatus())
-                    }
-                } else {
-                    // No tag — Deployments API only
-                    let deployments = try await fetchWorkerDeployments(accountId: accountId, scriptName: worker.id, limit: 5)
-                    if let latestDeployment = deployments.first {
-                        buildStatuses.append(latestDeployment.toBuildStatus(workerName: worker.id))
-                    } else {
-                        buildStatuses.append(worker.toBuildStatus())
-                    }
-                }
-            } catch {
-                DiagnosticsManager.shared.recordError(
-                    error,
-                    category: "cloudflare",
-                    message: "Fell back to default worker status after build lookup failed",
-                    metadata: ["accountId": accountId, "worker": worker.id]
-                )
-                buildStatuses.append(worker.toBuildStatus())
-            }
+        var canReadBuilds = true
+        let build: BuildStatus?
+        do {
+            build = try await buildsResult
+        } catch CloudflareError.httpError(let code) where code == 401 || code == 403 {
+            // The deployment is still a true answer; the caller reports the gap.
+            canReadBuilds = false
+            build = nil
         }
 
-        return buildStatuses.sorted { $0.createdAt > $1.createdAt }
+        let deploy: BuildStatus?
+        do {
+            deploy = try await deploysResult.first?.toBuildStatus(workerName: worker.id)
+        } catch CloudflareError.httpError(404) {
+            deploy = nil
+        }
+
+        return LatestStatus(
+            status: mostRecent(build, deploy) ?? worker.toBuildStatus(),
+            canReadBuilds: canReadBuilds
+        )
+    }
+
+    /// The project's latest deployment, or a nil status if it has never deployed.
+    func fetchLatestStatus(for project: PagesProject, accountId: String) async throws -> LatestStatus {
+        let statuses = try await fetchPagesDeployments(accountId: accountId, projectName: project.name)
+            .map { $0.toBuildStatus(projectName: project.name) }
+        return LatestStatus(
+            status: statuses.first {
+                $0.status == .inProgress && Date().timeIntervalSince($0.createdAt) < 60 * 60
+            } ?? statuses.first,
+            canReadBuilds: true
+        )
+    }
+
+    private func latestBuild(of worker: Worker, accountId: String) async throws -> BuildStatus? {
+        guard let tag = worker.tag else { return nil }
+        return try await fetchWorkerBuilds(accountId: accountId, workerTag: tag, limit: 1)
+            .first?.toBuildStatus(workerName: worker.id)
     }
 
     /// Picks the most relevant status when both a git build and a deployment exist.
     /// Prefers in-progress builds, then whichever is more recent.
     private func mostRecent(_ build: BuildStatus?, _ deploy: BuildStatus?) -> BuildStatus? {
-        switch (build, deploy) {
-        case (nil, nil): return nil
-        case (let x?, nil): return x
-        case (nil, let y?): return y
-        case (let x?, let y?):
-            // In-progress build is always the most relevant event
-            if !x.status.isComplete { return x }
-            // If deploy is newer, it's a distinct manual deploy
-            if y.createdAt > x.createdAt { return y }
-            // Otherwise prefer the build (richer git metadata)
-            return x
+        guard let build, let deploy else { return build ?? deploy }
+        // In-progress build is always the most relevant event
+        if !build.status.isComplete { return build }
+        if build.status != .canceled && build.produced(deploy) { return build }
+        return deploy.createdAt > build.createdAt ? deploy : build
+    }
+
+    // MARK: - Build logs and actions
+
+    func fetchBuildLog(for build: BuildStatus, accountId: String) async throws -> [String] {
+        if build.projectType == .pages {
+            let data = try await send("GET", "/accounts/\(accountId)/pages/projects/\(build.projectName)/deployments/\(build.id)/history/logs")
+            return try JSONDecoder().decode(PagesLogResponse.self, from: data).result.data.map(\.line)
+        }
+
+        var lines: [String] = []
+        var cursor: String?
+        for _ in 0..<20 {
+            let data = try await send(
+                "GET",
+                "/accounts/\(accountId)/builds/builds/\(build.id)/logs",
+                query: cursor.map { [URLQueryItem(name: "cursor", value: $0)] } ?? []
+            )
+            let log = try JSONDecoder().decode(WorkerBuildLogResponse.self, from: data).result
+            lines += (log.lines ?? []).map(\.text)
+            // A cursor is always sent; only `truncated` means there is more.
+            guard log.truncated == true, let next = log.cursor, next != cursor else { break }
+            cursor = next
+        }
+        return lines
+    }
+
+    func retryBuild(_ build: BuildStatus, workerTag: String?, accountId: String) async throws {
+        if build.projectType == .pages {
+            _ = try await send("POST", "/accounts/\(accountId)/pages/projects/\(build.projectName)/deployments/\(build.id)/retry")
+        } else {
+            guard let workerTag else { throw CloudflareError.invalidResponse }
+            _ = try await send("POST", "/accounts/\(accountId)/builds/workers/\(workerTag)/builds/\(build.id)/retry")
         }
     }
-    
-    func fetchBuildHistoryForPages(_ projects: [PagesProject], accountId: String) async throws -> [BuildStatus] {
-        var buildStatuses: [BuildStatus] = []
-        
-        // Fetch latest deployment for each visible pages project
-        for project in projects where project.isVisible {
-            do {
-                let deployments = try await fetchPagesDeployments(accountId: accountId, projectName: project.name, limit: 25)
-                // Prioritize in-progress deployments, otherwise get the most recent
-                let inProgressDeployment = deployments.first { deployment in
-                    let status = deployment.latest_stage.status.lowercased()
-                    return ["active", "building", "in_progress", "deploying"].contains(status)
-                }
-                
-                let selectedDeployment = inProgressDeployment ?? deployments.first
-                if let deployment = selectedDeployment {
-                    let status = deployment.toBuildStatus(projectName: project.name)
-                    buildStatuses.append(status)
-                }
-            } catch {
-                DiagnosticsManager.shared.recordError(
-                    error,
-                    category: "cloudflare",
-                    message: "Skipped Pages project after deployment lookup failed",
-                    metadata: ["accountId": accountId, "project": project.name]
-                )
-            }
-        }
-        
-        return buildStatuses.sorted { $0.createdAt > $1.createdAt }
+
+    func cancelWorkerBuild(_ build: BuildStatus, accountId: String) async throws {
+        _ = try await send("PUT", "/accounts/\(accountId)/builds/builds/\(build.id)/cancel")
     }
-    
+
+    private func send(_ method: String, _ path: String, query: [URLQueryItem] = []) async throws -> Data {
+        guard var components = URLComponents(string: baseURL + path) else { throw CloudflareError.invalidResponse }
+        if !query.isEmpty { components.queryItems = query }
+        guard let url = components.url else { throw CloudflareError.invalidResponse }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("Bearer \(try getApiKey())", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        // Repeating a change could start a second build, so only reads are retried.
+        let (data, response) = try await performRequest(request, maxAttempts: method == "GET" ? 3 : 1)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw responseError(for: url, response: response)
+        }
+        return data
+    }
+
     private func createJSONDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .formatted(Self.apiDateFormatter)
         return decoder
+    }
+
+    /// Performs a request with bounded retries. Retries transient network errors,
+    /// HTTP 429 (honoring `Retry-After`), and HTTP 5xx with exponential backoff.
+    /// Non-retryable responses (401/403/4xx, decode errors) are returned/thrown
+    /// to the caller's existing `statusCode == 200` handling unchanged.
+    private func performRequest(_ request: URLRequest, maxAttempts: Int = 3) async throws -> (Data, URLResponse) {
+        var attempt = 0
+        while true {
+            do {
+                let (data, response) = try await session.data(for: request)
+                if let http = response as? HTTPURLResponse,
+                   http.statusCode == 429 || http.statusCode >= 500,
+                   attempt + 1 < maxAttempts {
+                    let delay = retryDelay(for: http, attempt: attempt)
+                    DiagnosticsManager.shared.log(
+                        .warning,
+                        category: "cloudflare",
+                        message: "Transient HTTP \(http.statusCode); retrying",
+                        metadata: ["attempt": "\(attempt + 1)", "delaySeconds": String(format: "%.1f", delay)]
+                    )
+                    try await Task.sleep(for: .seconds(delay))
+                    attempt += 1
+                    continue
+                }
+                return (data, response)
+            } catch let urlError as URLError where Self.retryableURLErrorCodes.contains(urlError.code) {
+                guard attempt + 1 < maxAttempts else { throw urlError }
+                let delay = min(pow(2.0, Double(attempt)), 60)
+                DiagnosticsManager.shared.log(
+                    .warning,
+                    category: "cloudflare",
+                    message: "Transient network error; retrying",
+                    metadata: ["attempt": "\(attempt + 1)", "error": "\(urlError.code.rawValue)"]
+                )
+                try await Task.sleep(for: .seconds(delay))
+                attempt += 1
+            }
+        }
+    }
+
+    private func retryDelay(for response: HTTPURLResponse, attempt: Int) -> TimeInterval {
+        if response.statusCode == 429,
+           let header = response.value(forHTTPHeaderField: "Retry-After"),
+           let seconds = Double(header) {
+            return min(seconds, 60)
+        }
+        return min(pow(2.0, Double(attempt)), 60) // 1s, 2s, 4s, …
     }
 
     private func responseError(for url: URL, response: URLResponse?) -> CloudflareError {
@@ -329,22 +415,40 @@ class CloudflareService {
     }
 }
 
-enum CloudflareError: Error {
+struct LatestStatus {
+    let status: BuildStatus?
+    /// False when the API key isn't allowed to read Workers Builds.
+    let canReadBuilds: Bool
+}
+
+enum CloudflareError: LocalizedError {
     case noApiKey
     case invalidResponse
     case httpError(statusCode: Int)
     case apiError([APIError])
-    
-    var localizedDescription: String {
+
+    // Conform to LocalizedError so `(error as Error).localizedDescription` — used
+    // in the view models' catch blocks — yields the friendly message, not the
+    // generic "operation couldn't be completed" bridge string.
+    var errorDescription: String? { friendlyDescription }
+
+    /// Short, user-facing message for inline UI (e.g. the refresh-error banner).
+    var friendlyDescription: String {
         switch self {
         case .noApiKey:
-            return "No API key found. Please add your Cloudflare API key in settings."
+            return "No API key — add one in Settings"
         case .invalidResponse:
-            return "Invalid response from Cloudflare API"
-        case .httpError(let statusCode):
-            return "HTTP error: \(statusCode)"
+            return "Couldn't reach Cloudflare"
+        case .httpError(let code):
+            switch code {
+            case 401: return "Invalid API key — check Settings"
+            case 403: return "API key is missing a permission — check Settings"
+            case 429: return "Rate limited by Cloudflare"
+            case 500...599: return "Cloudflare server error (\(code))"
+            default: return "Cloudflare request failed (\(code))"
+            }
         case .apiError(let errors):
-            return errors.map { "Error \($0.code): \($0.message)" }.joined(separator: "\n")
+            return errors.first?.message ?? "Cloudflare returned an error"
         }
     }
-} 
+}

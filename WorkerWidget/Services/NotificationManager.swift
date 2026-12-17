@@ -6,7 +6,8 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NotificationManager()
     
     private let userDefaults = UserDefaults.standard
-    private let lastKnownStatusKey = "last_known_build_status"
+    private let lastKnownBuildsKey = "last_known_builds"
+    private let staleSuccessAge: TimeInterval = 60 * 60
     private let buildStatusCategoryIdentifier = "build_status_category"
     private let openBuildActionIdentifier = "open_build"
     
@@ -36,122 +37,110 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     
     // MARK: - Build Status Tracking
     
-    func checkForBuildStatusChanges(_ newBuildHistory: [BuildStatus], accountId: String) {
-        let previousStatuses = getLastKnownStatuses()
+    struct KnownBuild: Codable {
+        let id: String
+        let status: BuildStatus.BuildStatusType
+        let createdAt: Date
+        /// Whether the last finished build failed, kept while a new one runs.
+        let wasFailing: Bool
+    }
 
+    enum Event {
+        case failed, recovered, deployed
+    }
+
+    /// Compares checked builds with the last known ones. Pass only builds that
+    /// were actually fetched; projects left out keep their baseline.
+    func checkForBuildStatusChanges(_ builds: [BuildStatus], accountId: String) {
+        var known = getKnownBuilds()
         // First load — save baseline without notifying
-        if previousStatuses.isEmpty {
-            saveLastKnownStatuses(newBuildHistory)
-            return
-        }
+        let isFirstLoad = known.isEmpty
 
-        var newFailures: [BuildStatus] = []
-        var recoveries: [BuildStatus] = []
-
-        for build in newBuildHistory {
-            let buildKey = "\(build.projectName)_\(build.projectType.rawValue)"
-            let previousStatus = previousStatuses[buildKey]
-
-            if build.status == .failure && previousStatus != .failure {
-                newFailures.append(build)
-            } else if build.status == .success && previousStatus == .failure {
-                recoveries.append(build)
+        for build in builds {
+            let previous = known[build.projectKey]
+            if !isFirstLoad, let event = event(for: build, previous: previous) {
+                send(event, for: build, accountId: accountId)
             }
-        }
 
-        for failure in newFailures {
-            sendBuildFailureNotification(failure, accountId: accountId)
-        }
-
-        for recovery in recoveries {
-            sendBuildRecoveredNotification(recovery, accountId: accountId)
-        }
-
-        saveLastKnownStatuses(newBuildHistory)
-    }
-    
-    private func getLastKnownStatuses() -> [String: BuildStatus.BuildStatusType] {
-        guard let data = userDefaults.data(forKey: lastKnownStatusKey),
-              let statuses = try? JSONDecoder().decode([String: String].self, from: data) else {
-            return [:]
-        }
-        
-        var result: [String: BuildStatus.BuildStatusType] = [:]
-        for (key, value) in statuses {
-            if let status = BuildStatus.BuildStatusType(rawValue: value) {
-                result[key] = status
+            let wasFailing: Bool
+            switch build.status {
+            case .failure: wasFailing = true
+            case .success: wasFailing = false
+            default: wasFailing = previous?.wasFailing ?? false
             }
+            known[build.projectKey] = KnownBuild(
+                id: build.id,
+                status: build.status,
+                createdAt: build.createdAt,
+                wasFailing: wasFailing
+            )
         }
-        return result
-    }
-    
-    private func saveLastKnownStatuses(_ buildHistory: [BuildStatus]) {
-        var statuses: [String: String] = [:]
-        
-        for build in buildHistory {
-            let buildKey = "\(build.projectName)_\(build.projectType.rawValue)"
-            statuses[buildKey] = build.status.rawValue
-        }
-        
-        if let data = try? JSONEncoder().encode(statuses) {
-            userDefaults.set(data, forKey: lastKnownStatusKey)
+
+        if let data = try? JSONEncoder().encode(known) {
+            userDefaults.set(data, forKey: lastKnownBuildsKey)
         }
     }
-    
+
+    func event(for build: BuildStatus, previous: KnownBuild?) -> Event? {
+        let isRecent = Date().timeIntervalSince(build.completedAt ?? build.createdAt) < staleSuccessAge
+        guard let previous else {
+            // Newly listed project: only a fresh failure is news.
+            return build.status == .failure && isRecent ? .failed : nil
+        }
+
+        // Same result as before, or an older build resurfacing.
+        if build.id == previous.id && build.status == previous.status { return nil }
+        if build.createdAt < previous.createdAt { return nil }
+
+        switch build.status {
+        case .failure: return .failed
+        case .success where previous.wasFailing: return .recovered
+        // Skip the backlog after the Mac has been asleep or the app closed.
+        case .success: return isRecent ? .deployed : nil
+        default: return nil
+        }
+    }
+
+    private func getKnownBuilds() -> [String: KnownBuild] {
+        guard let data = userDefaults.data(forKey: lastKnownBuildsKey) else { return [:] }
+        return (try? JSONDecoder().decode([String: KnownBuild].self, from: data)) ?? [:]
+    }
+
     // MARK: - Notification Sending
-    
-    private func sendBuildFailureNotification(_ build: BuildStatus, accountId: String) {
+
+    private func send(_ event: Event, for build: BuildStatus, accountId: String) {
         let content = UNMutableNotificationContent()
-        content.title = "Build Failed"
-        content.body = notificationBody(for: build, suffix: "failed")
-        content.sound = .default
+        switch event {
+        case .failed:
+            content.title = "Build Failed"
+            content.body = notificationBody(for: build, suffix: "failed")
+            content.sound = .default
+        case .recovered:
+            content.title = "Build Recovered"
+            content.body = notificationBody(for: build, suffix: "is back to green")
+            content.sound = .default
+        case .deployed:
+            content.title = "Deployed"
+            content.body = notificationBody(for: build, suffix: "is live")
+        }
         content.categoryIdentifier = buildStatusCategoryIdentifier
         content.userInfo = buildUserInfo(for: build, accountId: accountId)
-        
-        // Create request
+
         let request = UNNotificationRequest(
-            identifier: "build_failure_\(build.projectName)_\(Date().timeIntervalSince1970)",
+            identifier: "build_\(build.projectKey)_\(build.id)_\(build.status.rawValue)",
             content: content,
             trigger: nil // Send immediately
         )
-        
-        // Send notification
-        UNUserNotificationCenter.current().add(request) { error in
-            if let error = error {
-                DiagnosticsManager.shared.recordError(error, category: "notifications", message: "Failed to send build failure notification")
-            } else {
-                DiagnosticsManager.shared.log(
-                    .info,
-                    category: "notifications",
-                    message: "Sent build failure notification",
-                    metadata: ["project": build.projectName]
-                )
-            }
-        }
-    }
 
-    private func sendBuildRecoveredNotification(_ build: BuildStatus, accountId: String) {
-        let content = UNMutableNotificationContent()
-        content.title = "Build Recovered"
-        content.body = notificationBody(for: build, suffix: "is back to green")
-        content.sound = .default
-        content.categoryIdentifier = buildStatusCategoryIdentifier
-        content.userInfo = buildUserInfo(for: build, accountId: accountId)
-        
-        let request = UNNotificationRequest(
-            identifier: "build_recovered_\(build.projectName)_\(Date().timeIntervalSince1970)",
-            content: content,
-            trigger: nil
-        )
-        
+        let title = content.title
         UNUserNotificationCenter.current().add(request) { error in
-            if let error = error {
-                DiagnosticsManager.shared.recordError(error, category: "notifications", message: "Failed to send build recovery notification")
+            if let error {
+                DiagnosticsManager.shared.recordError(error, category: "notifications", message: "Failed to send notification: \(title)")
             } else {
                 DiagnosticsManager.shared.log(
                     .info,
                     category: "notifications",
-                    message: "Sent build recovery notification",
+                    message: "Sent notification: \(title)",
                     metadata: ["project": build.projectName]
                 )
             }
@@ -161,11 +150,20 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     // MARK: - Settings
     
     func clearStoredStatuses() {
-        userDefaults.removeObject(forKey: lastKnownStatusKey)
+        userDefaults.removeObject(forKey: lastKnownBuildsKey)
         DiagnosticsManager.shared.log(.info, category: "notifications", message: "Cleared stored build statuses")
     }
 
     // MARK: - Notification Actions
+
+    // Without this macOS drops notifications while the list is open.
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
+    }
 
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,

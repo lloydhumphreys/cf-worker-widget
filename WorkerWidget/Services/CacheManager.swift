@@ -40,7 +40,8 @@ class CacheManager {
         return buildHistory
     }
 
-    func cacheBuildHistory(_ buildHistory: [BuildStatus]) {
+    /// Saves the list. Only the `refreshed` projects count as freshly checked.
+    func cacheBuildHistory(_ buildHistory: [BuildStatus], refreshed: Set<String>) {
         cacheQueue.async {
             guard let data = try? JSONEncoder().encode(buildHistory) else { return }
             self.userDefaults.set(data, forKey: self.buildHistoryKey)
@@ -50,8 +51,8 @@ class CacheManager {
             var timestamps: [String: TimeInterval] = self.userDefaults.dictionary(forKey: self.lastUpdatedKey) as? [String: TimeInterval] ?? [:]
             let now = Date().timeIntervalSince1970
 
-            for item in buildHistory {
-                timestamps[item.projectName] = now
+            for project in refreshed {
+                timestamps[project] = now
             }
 
             self.userDefaults.set(timestamps, forKey: self.lastUpdatedKey)
@@ -115,9 +116,12 @@ class CacheManager {
     // MARK: - Cache Management
 
     func clearCache() {
-        userDefaults.removeObject(forKey: buildHistoryKey)
-        userDefaults.removeObject(forKey: lastUpdatedKey)
-        userDefaults.removeObject(forKey: cacheTimestampKey)
+        // On the queue, so a pending write can't bring the old list back.
+        cacheQueue.sync {
+            userDefaults.removeObject(forKey: buildHistoryKey)
+            userDefaults.removeObject(forKey: lastUpdatedKey)
+            userDefaults.removeObject(forKey: cacheTimestampKey)
+        }
     }
 
     func getCacheStats() -> CacheStats {

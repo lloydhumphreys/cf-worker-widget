@@ -13,7 +13,7 @@ struct SettingsView: View {
     
     var body: some View {
         TabView {
-            ConnectionView(apiKey: $apiKey, errorMessage: $errorMessage)
+            ConnectionView(apiKey: $apiKey, errorMessage: $errorMessage, workersViewModel: workersViewModel)
                 .tabItem {
                     Label("Cloudflare Connection", systemImage: "cloud")
                 }
@@ -31,6 +31,7 @@ struct SettingsView: View {
         .frame(width: 620, height: 460)
         .onAppear {
             loadApiKey()
+            workersViewModel.activate()
             Task {
                 await workersViewModel.loadAccounts()
             }
@@ -45,6 +46,12 @@ struct SettingsView: View {
             Task {
                 await workersViewModel.loadAccounts()
             }
+        }
+        // Follow the picker in the build list.
+        .onReceive(DataManager.shared.workersViewModel.$selectedAccountId) { accountId in
+            guard let accountId, workersViewModel.isActive,
+                  let current = workersViewModel.selectedAccountId, current != accountId else { return }
+            Task { await workersViewModel.selectAccount(accountId) }
         }
     }
     
@@ -65,6 +72,7 @@ struct SettingsView: View {
 struct ConnectionView: View {
     @Binding var apiKey: String
     @Binding var errorMessage: String?
+    @ObservedObject var workersViewModel: WorkersViewModel
     @State private var refreshMinutes: Int = DataManager.shared.refreshIntervalMinutes
     @State private var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
 
@@ -82,6 +90,10 @@ struct ConnectionView: View {
                         saveApiKey()
                     }
                     .disabled(apiKey.isEmpty)
+                }
+
+                if !workersViewModel.accounts.isEmpty {
+                    AccountPicker(viewModel: workersViewModel)
                 }
 
                 if let error = errorMessage {
@@ -161,7 +173,7 @@ struct ConnectionView: View {
 
             // Launch skips the auto-refresh timer when no key exists, so
             // (re)start it here once the user has provided one.
-            DataManager.shared.setAutoRefresh(enabled: DataManager.shared.autoRefreshEnabled)
+            DataManager.shared.startPeriodicRefresh()
 
             // Trigger loading of accounts after successful save
             NotificationCenter.default.post(name: .apiKeyUpdated, object: nil)
@@ -175,6 +187,29 @@ struct ConnectionView: View {
     }
 }
 
+struct AccountPicker: View {
+    @ObservedObject var viewModel: WorkersViewModel
+
+    var body: some View {
+        Picker("Account", selection: Binding(
+            get: { viewModel.selectedAccountId },
+            set: { newValue in
+                guard let newValue, newValue != viewModel.selectedAccountId else { return }
+                // Settings loads its own project lists.
+                if viewModel !== DataManager.shared.workersViewModel {
+                    Task { await viewModel.selectAccount(newValue) }
+                }
+                Task { await DataManager.shared.selectAccount(newValue) }
+            }
+        )) {
+            ForEach(viewModel.accounts) { account in
+                Text(account.name).tag(account.id as String?)
+            }
+        }
+        .pickerStyle(.menu)
+    }
+}
+
 struct WorkersView: View {
     @ObservedObject var viewModel: WorkersViewModel
     
@@ -182,20 +217,8 @@ struct WorkersView: View {
         VStack(alignment: .leading, spacing: 16) {
             // Account Picker
             if !viewModel.accounts.isEmpty {
-                Picker("Account", selection: $viewModel.selectedAccountId) {
-                    ForEach(viewModel.accounts, id: \.id) { account in
-                        Text(account.name).tag(account.id as String?)
-                    }
-                }
-                .pickerStyle(PopUpButtonPickerStyle())
-                .onChange(of: viewModel.selectedAccountId) { _, id in
-                    guard viewModel.isActive, let id = id else { return }
-                    Task {
-                        await viewModel.loadWorkers(for: id)
-                        await viewModel.loadPagesProjects(for: id)
-                    }
-                }
-                .padding(.horizontal)
+                AccountPicker(viewModel: viewModel)
+                    .padding(.horizontal)
             }
             
             // Enable/Disable All

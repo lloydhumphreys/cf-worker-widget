@@ -5,8 +5,9 @@ struct CFAccount: Identifiable, Codable, Hashable {
     let name: String
 }
 
-struct AccountsResponse: Codable {
+struct AccountsResponse: Codable, PaginatedResponse {
     let result: [CFAccount]
     let success: Bool
     let errors: [APIError]
-} 
+    let result_info: ResultInfo?
+}

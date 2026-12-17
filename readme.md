@@ -21,8 +21,8 @@ Click the cloud icon in your menu bar to see the latest status of all your proje
 
 Your API token needs these permissions:
 - **Workers Scripts**: Read
-- **Workers Builds Configuration**: Read (for Workers with Builds/GitHub integration)
-- **Pages**: Read
+- **Workers Builds Configuration**: Edit (for Workers with Builds/GitHub integration)
+- **Pages**: Edit
 
 The token is stored in your macOS Keychain.
 

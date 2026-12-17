@@ -17,15 +17,33 @@ struct Worker: Identifiable, Codable {
 }
 
 // Response wrapper for Cloudflare API
-struct WorkersResponse: Codable {
+struct WorkersResponse: Codable, PaginatedResponse {
     let success: Bool
     let result: [Worker]
     let errors: [APIError]
+    let result_info: ResultInfo?
 }
 
 struct APIError: Codable {
     let code: Int
     let message: String
+}
+
+/// Cloudflare API v4 pagination metadata, returned on list endpoints.
+struct ResultInfo: Codable {
+    let page: Int?
+    let per_page: Int?
+    let total_count: Int?
+    let total_pages: Int?
+}
+
+/// A Cloudflare list response that can be paged through with `fetchAllPages`.
+protocol PaginatedResponse: Decodable {
+    associatedtype Element: Decodable
+    var result: [Element] { get }
+    var success: Bool { get }
+    var errors: [APIError] { get }
+    var result_info: ResultInfo? { get }
 }
 
 // Extension to convert Worker to BuildStatus

@@ -51,7 +51,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverDelegat
         if KeychainManager.isApiKeyConfigured {
             Task {
                 await DataManager.shared.refreshBuildHistory(force: true)
-                DataManager.shared.setAutoRefresh(enabled: DataManager.shared.autoRefreshEnabled)
+                DataManager.shared.startPeriodicRefresh()
             }
         }
 
@@ -112,6 +112,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverDelegat
         } else {
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
+            Task { await DataManager.shared.refreshIfOlder(than: 30) }
         }
     }
 

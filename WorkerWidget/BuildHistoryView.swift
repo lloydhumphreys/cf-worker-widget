@@ -4,6 +4,12 @@ struct BuildHistoryView: View {
     @State private var selectedProject: BuildStatus?
     @State private var detailBuilds: [BuildStatus] = []
     @State private var loadingDetail = false
+    @State private var detailError: String?
+    /// Failed builds whose log is open.
+    @State private var openLogs: Set<String> = []
+    /// The build a retry or cancel is being sent for.
+    @State private var pendingActionId: String?
+    @State private var actionError: String?
     @StateObject private var dataManager = DataManager.shared
     @StateObject private var networkMonitor = NetworkMonitor.shared
     @Environment(\.openSettings) private var openSettings
@@ -16,6 +22,32 @@ struct BuildHistoryView: View {
         openSettings()
     }
 
+    /// Inline, dismissible banner for a failed refresh or build action. Mirrors
+    /// the offline-badge styling.
+    @ViewBuilder
+    private func errorBanner(_ message: String, onDismiss: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10, weight: .semibold))
+            Text(message)
+                .font(.system(size: 11, weight: .medium))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+        }
+        .foregroundColor(.orange)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.orange.opacity(0.1))
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Toolbar
@@ -23,8 +55,7 @@ struct BuildHistoryView: View {
                 if selectedProject != nil {
                     Button(action: {
                         withAnimation(.easeInOut(duration: 0.2)) {
-                            selectedProject = nil
-                            detailBuilds = []
+                            closeDetail()
                         }
                     }) {
                         HStack(spacing: 4) {
@@ -58,20 +89,6 @@ struct BuildHistoryView: View {
                     }
                     .frame(width: 16, height: 16)
 
-                    Button(action: {
-                        dataManager.setAutoRefresh(enabled: !dataManager.autoRefreshEnabled)
-                    }) {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(dataManager.autoRefreshEnabled ? .green : Color.secondary.opacity(0.4))
-                                .frame(width: 6, height: 6)
-                            Text(dataManager.autoRefreshEnabled ? "Auto" : "Paused")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .foregroundColor(.secondary)
-                    }
-                    .buttonStyle(.plain)
-
                     Spacer()
                 }
 
@@ -99,8 +116,24 @@ struct BuildHistoryView: View {
                 .buttonStyle(.plain)
                 .foregroundColor(.secondary)
             }
+            .overlay {
+                if selectedProject == nil {
+                    ToolbarAccountPicker(viewModel: dataManager.workersViewModel)
+                }
+            }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
+
+            // Non-fatal refresh error (only in list view, with cached data present).
+            if selectedProject == nil,
+               let bannerMessage = dataManager.lastRefreshError,
+               !dataManager.buildHistory.isEmpty {
+                errorBanner(bannerMessage) { dataManager.dismissRefreshError() }
+            }
+
+            if selectedProject != nil, let actionError {
+                errorBanner(actionError) { self.actionError = nil }
+            }
 
             if selectedProject != nil {
                 BuildHistoryRow(buildStatus: detailBuilds.first ?? selectedProject!)
@@ -151,12 +184,15 @@ struct BuildHistoryView: View {
                 )
             }
         }
-        .onAppear {
-            if dataManager.buildHistory.isEmpty {
-                Task {
-                    await dataManager.smartRefresh()
-                }
-            }
+        // Keep the open project in step with the list: a build finishing or a new
+        // one starting reloads it.
+        .onChange(of: currentDetailKey) { old, new in
+            guard old != nil, new != nil, let selectedProject else { return }
+            Task { await loadDetail(for: selectedProject) }
+        }
+        // The open project belongs to the previous account.
+        .onReceive(dataManager.workersViewModel.$selectedAccountId.removeDuplicates().dropFirst()) { _ in
+            closeDetail()
         }
     }
 
@@ -186,8 +222,8 @@ struct BuildHistoryView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Label("Workers Scripts — Read", systemImage: "checkmark.circle.fill")
-                    Label("Workers Builds Configuration — Read", systemImage: "checkmark.circle.fill")
-                    Label("Cloudflare Pages — Read", systemImage: "checkmark.circle.fill")
+                    Label("Workers Builds Configuration — Edit", systemImage: "checkmark.circle.fill")
+                    Label("Cloudflare Pages — Edit", systemImage: "checkmark.circle.fill")
                 }
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(.secondary)
@@ -246,18 +282,7 @@ struct BuildHistoryView: View {
                 BuildHistoryRow(buildStatus: buildStatus)
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        let target = buildStatus
-                        selectedProject = target
-                        detailBuilds = []
-                        loadingDetail = true
-                        Task {
-                            let results = await dataManager.fetchRecentBuilds(for: target)
-                            // Only apply if the user hasn't navigated away
-                            if selectedProject?.id == target.id {
-                                detailBuilds = results
-                                loadingDetail = false
-                            }
-                        }
+                        openDetail(for: buildStatus)
                     }
                 if index < items.count - 1 {
                     Divider().opacity(0.35)
@@ -280,6 +305,18 @@ struct BuildHistoryView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 40)
+        } else if let detailError {
+            VStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 20, weight: .light))
+                    .foregroundColor(.orange)
+                Text(detailError)
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 40)
         } else if detailBuilds.isEmpty {
             VStack(spacing: 6) {
                 Image(systemName: "tray")
@@ -293,16 +330,100 @@ struct BuildHistoryView: View {
             .padding(.vertical, 40)
         } else {
             ForEach(Array(detailBuilds.enumerated()), id: \.element.id) { index, build in
-                DetailBuildRow(build: build, onOpen: {
-                    openBuildInBrowser(build)
-                })
+                let showsLog = build.status == .failure && build.hasBuildLog
+                VStack(spacing: 0) {
+                    DetailBuildRow(
+                        build: build,
+                        isBusy: pendingActionId == build.id,
+                        // Retrying an older build would put old code live.
+                        onRetry: index == 0 && build.canRetry ? { perform(build) { try await dataManager.retry(build) } } : nil,
+                        onCancel: build.canCancel ? { perform(build) { try await dataManager.cancel(build) } } : nil,
+                        onOpen: { openBuildInBrowser(build) }
+                    )
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        openBuildInBrowser(build)
+                        if showsLog {
+                            openLogs.formSymmetricDifference([build.id])
+                        } else {
+                            openBuildInBrowser(build)
+                        }
                     }
+
+                    if showsLog && openLogs.contains(build.id) {
+                        BuildLogView(build: build)
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 8)
+                    }
+                }
                 if index < detailBuilds.count - 1 {
                     Divider().opacity(0.35)
                 }
+            }
+        }
+    }
+
+    // MARK: - Detail Loading
+
+    /// Identifies the open project's latest build and its status.
+    private var currentDetailKey: String? {
+        guard let selectedProject,
+              let current = dataManager.buildHistory.first(where: { $0.projectKey == selectedProject.projectKey })
+        else { return nil }
+        return "\(current.id)_\(current.status.rawValue)"
+    }
+
+    private func openDetail(for project: BuildStatus) {
+        selectedProject = project
+        detailBuilds = []
+        openLogs = []
+        loadingDetail = true
+        Task { await loadDetail(for: project) }
+    }
+
+    private func closeDetail() {
+        selectedProject = nil
+        detailBuilds = []
+        detailError = nil
+        actionError = nil
+        openLogs = []
+    }
+
+    private func loadDetail(for project: BuildStatus) async {
+        let result: Result<[BuildStatus], Error>
+        do {
+            result = .success(try await dataManager.fetchRecentBuilds(for: project))
+        } catch {
+            result = .failure(error)
+        }
+        // Only apply if the user hasn't navigated away
+        guard selectedProject?.projectKey == project.projectKey else { return }
+
+        loadingDetail = false
+        switch result {
+        case .success(let builds):
+            // Open the log of a build that has just turned out to have failed.
+            if let latest = builds.first, latest.status == .failure,
+               detailBuilds.first?.id != latest.id || detailBuilds.first?.status != .failure {
+                openLogs.insert(latest.id)
+            }
+            detailBuilds = builds
+            detailError = nil
+        case .failure(let error):
+            detailError = detailBuilds.isEmpty ? error.localizedDescription : nil
+        }
+    }
+
+    private func perform(_ build: BuildStatus, action: @escaping () async throws -> Void) {
+        guard pendingActionId == nil else { return }
+        pendingActionId = build.id
+        actionError = nil
+        Task {
+            defer { pendingActionId = nil }
+            do {
+                try await action()
+                if let selectedProject { await loadDetail(for: selectedProject) }
+            } catch {
+                actionError = error.localizedDescription
             }
         }
     }
@@ -320,6 +441,23 @@ struct BuildHistoryView: View {
         }
     }
 
+}
+
+// MARK: - Toolbar Account Picker
+
+private struct ToolbarAccountPicker: View {
+    @ObservedObject var viewModel: WorkersViewModel
+
+    var body: some View {
+        if viewModel.accounts.count > 1 {
+            AccountPicker(viewModel: viewModel)
+                .labelsHidden()
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .fixedSize()
+                .frame(maxWidth: 190)
+        }
+    }
 }
 
 // MARK: - Build History Row (summary)
@@ -403,6 +541,9 @@ struct BuildHistoryRow: View {
 
 struct DetailBuildRow: View {
     let build: BuildStatus
+    var isBusy = false
+    var onRetry: (() -> Void)?
+    var onCancel: (() -> Void)?
     let onOpen: (() -> Void)?
 
     @State private var isHovered = false
@@ -463,6 +604,29 @@ struct DetailBuildRow: View {
                         }
                     }
                 }
+            }
+
+            if isBusy {
+                ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.7)
+                    .frame(width: 12, height: 12)
+            } else if let onRetry {
+                Button(action: onRetry) {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(.secondary)
+                .help("Retry")
+            } else if let onCancel {
+                Button(action: onCancel) {
+                    Image(systemName: "stop.circle")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(.secondary)
+                .help("Cancel")
             }
 
             if let onOpen {

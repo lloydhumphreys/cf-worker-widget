@@ -10,6 +10,22 @@ class WorkersViewModel: ObservableObject {
     @Published var error: String?
     @Published var isActive: Bool = true
     
+    func activate() {
+        isActive = true
+    }
+
+    /// Switches account, remembers the choice for the build list, and loads its
+    /// projects.
+    func selectAccount(_ accountId: String) async {
+        AppPreferences.selectedAccountId = accountId
+        selectedAccountId = accountId
+        workers = []
+        pagesProjects = []
+        await loadWorkers(for: accountId)
+        guard selectedAccountId == accountId else { return }
+        await loadPagesProjects(for: accountId)
+    }
+
     func deactivate() {
         isActive = false
         // Clear data to prevent stale state
@@ -18,7 +34,11 @@ class WorkersViewModel: ObservableObject {
         error = nil
     }
     
-    func loadAccounts() async {
+    /// Loads accounts and selects one. When `thenLoadProjects` is true (the
+    /// default, used by Settings) it also fetches that account's workers and
+    /// pages. DataManager passes `false` and fetches those itself once, to avoid
+    /// fetching the workers/pages lists twice per refresh.
+    func loadAccounts(thenLoadProjects: Bool = true) async {
         guard isActive else { return }
         isLoading = true
         error = nil
@@ -27,14 +47,15 @@ class WorkersViewModel: ObservableObject {
             accounts = try await CloudflareService.shared.fetchAccounts()
             guard isActive else { return }
 
-            let preferredAccountId = selectedAccountId.flatMap { currentId in
-                accounts.contains(where: { $0.id == currentId }) ? currentId : nil
-            } ?? accounts.first?.id
+            let preferredAccountId = await resolveAccountId()
+            guard isActive else { return }
 
             if let preferredAccountId {
                 selectedAccountId = preferredAccountId
-                await loadWorkers(for: preferredAccountId)
-                await loadPagesProjects(for: preferredAccountId)
+                if thenLoadProjects {
+                    await loadWorkers(for: preferredAccountId)
+                    await loadPagesProjects(for: preferredAccountId)
+                }
             }
         } catch {
             guard isActive else { return }
@@ -46,12 +67,42 @@ class WorkersViewModel: ObservableObject {
         isLoading = false
     }
     
+    /// The saved choice wins. Without one, stay on the account used last time,
+    /// moving to the first account with projects only if that one is empty. The
+    /// API's account order is arbitrary, so it can't decide this alone.
+    private func resolveAccountId() async -> String? {
+        let ids = accounts.map(\.id)
+        if let saved = AppPreferences.selectedAccountId, ids.contains(saved) {
+            return saved
+        }
+        if let current = selectedAccountId, ids.contains(current),
+           !workers.isEmpty || !pagesProjects.isEmpty {
+            return current
+        }
+        guard ids.count > 1 else { return ids.first }
+
+        let previous = AppPreferences.lastRefreshedAccountId.flatMap { ids.contains($0) ? $0 : nil }
+        let candidates = [previous].compactMap { $0 } + ids.filter { $0 != previous }
+
+        for id in candidates {
+            do {
+                if try await !CloudflareService.shared.fetchWorkers(accountId: id).isEmpty { return id }
+                if try await !CloudflareService.shared.fetchPagesProjects(accountId: id).isEmpty { return id }
+            } catch {
+                // A failed lookup doesn't mean the account is empty.
+                if id == previous { return id }
+            }
+        }
+        return candidates.first
+    }
+
     func loadWorkers(for accountId: String) async {
         guard isActive else { return }
         isLoading = true
         error = nil
         do {
             var loadedWorkers = try await CloudflareService.shared.fetchWorkers(accountId: accountId)
+            guard selectedAccountId == accountId else { return }
             AppPreferences.applyWorkerVisibility(to: &loadedWorkers)
             workers = loadedWorkers
         } catch {
@@ -74,6 +125,7 @@ class WorkersViewModel: ObservableObject {
         error = nil
         do {
             var loadedPagesProjects = try await CloudflareService.shared.fetchPagesProjects(accountId: accountId)
+            guard selectedAccountId == accountId else { return }
             AppPreferences.applyPagesVisibility(to: &loadedPagesProjects)
             pagesProjects = loadedPagesProjects
         } catch {

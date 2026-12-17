@@ -14,7 +14,31 @@ struct BuildStatus: Identifiable, Codable {
     let commitHash: String?
     let branch: String?
     let commitMessage: String?
-    
+    /// True when Cloudflare built this from a repository, so it can have logs
+    /// and be retried. Uploads such as `wrangler deploy` are not builds.
+    var isRepositoryBuild: Bool? = nil
+
+    var projectKey: String { "\(projectName)_\(projectType.rawValue)" }
+
+    var hasBuildLog: Bool {
+        isRepositoryBuild == true || projectType == .pages
+    }
+
+    /// Orders a project's history the way the list picks its latest entry: a
+    /// running build first, then by when each one finished.
+    var finishedAt: Date {
+        status.isComplete ? (completedAt ?? createdAt) : .distantFuture
+    }
+
+    var canRetry: Bool {
+        isRepositoryBuild == true && (status == .failure || status == .canceled)
+    }
+
+    /// Cloudflare documents no way to cancel a Pages build.
+    var canCancel: Bool {
+        isRepositoryBuild == true && projectType == .worker && !status.isComplete
+    }
+
     enum ProjectType: String, Codable, CaseIterable {
         case worker = "worker"
         case pages = "pages"
@@ -97,15 +121,14 @@ struct WorkerDeployment: Codable {
     let id: String
     let source: String
     let strategy: String
-    let author_email: String
-    let annotations: [String: String]
+    let annotations: [String: String]?
     let versions: [WorkerVersion]
     let created_on: Date
 }
 
 struct WorkerVersion: Codable {
     let version_id: String
-    let percentage: Int
+    let percentage: Double
 }
 
 // API Response wrappers - matches actual response structure
@@ -113,7 +136,6 @@ struct WorkerDeploymentsResponse: Codable {
     let success: Bool
     let result: WorkerDeploymentContainer
     let errors: [APIError]
-    let messages: [String]
 }
 
 struct WorkerDeploymentContainer: Codable {
@@ -167,11 +189,12 @@ extension WorkerBuild {
         let outcome = build_outcome?.lowercased() ?? ""
         let st = status.lowercased()
 
-        if outcome == "failure" || st == "failed" {
+        // Documented outcomes: success, fail, skipped, cancelled, terminated.
+        if ["fail", "failure", "failed", "terminated"].contains(outcome) || st == "failed" {
             buildStatus = .failure
         } else if outcome == "success" {
             buildStatus = .success
-        } else if outcome == "canceled" || st == "canceled" {
+        } else if ["cancelled", "canceled", "skipped"].contains(outcome) || st == "canceled" {
             buildStatus = .canceled
         } else if st == "running" || st == "building" || st == "initializing" {
             buildStatus = .inProgress
@@ -205,7 +228,8 @@ extension WorkerBuild {
             deploymentId: build_uuid,
             commitHash: commitHash,
             branch: branch,
-            commitMessage: commitMessage ?? "Build \(outcome)"
+            commitMessage: commitMessage ?? "Build \(outcome)",
+            isRepositoryBuild: true
         )
     }
 
@@ -217,6 +241,49 @@ extension WorkerBuild {
         }
         let iso8601 = ISO8601DateFormatter()
         return iso8601.date(from: dateString)
+    }
+}
+
+struct WorkerBuildLogResponse: Decodable {
+    let result: Log
+
+    struct Log: Decodable {
+        let lines: [Line]?
+        let cursor: String?
+        let truncated: Bool?
+    }
+
+    /// Sent as a `[timestamp, text]` pair.
+    struct Line: Decodable {
+        let text: String
+
+        init(from decoder: Decoder) throws {
+            var pair = try decoder.unkeyedContainer()
+            _ = try pair.decode(Double.self)
+            text = try pair.decode(String.self)
+        }
+    }
+}
+
+struct PagesLogResponse: Decodable {
+    let result: Log
+
+    struct Log: Decodable {
+        let data: [Line]
+    }
+
+    struct Line: Decodable {
+        let line: String
+    }
+}
+
+extension BuildStatus {
+    /// A repository build deploys through wrangler, so it shows up again as a
+    /// deployment made while the build was running.
+    func produced(_ deployment: BuildStatus) -> Bool {
+        guard isRepositoryBuild == true, deployment.createdAt >= createdAt else { return false }
+        guard let completedAt else { return true }
+        return deployment.createdAt <= completedAt
     }
 }
 
@@ -247,9 +314,12 @@ extension WorkerDeployment {
             completedAt: deploymentStatus == .success ? self.created_on : nil,
             environment: "production",
             deploymentId: self.id,
-            commitHash: String(primaryVersion?.version_id.prefix(8) ?? ""),
+            // version_id is a UUID, not a git SHA — don't fabricate a commit hash.
+            // Real hashes only come from the Builds API / Pages git integration.
+            commitHash: nil,
             branch: self.source,
-            commitMessage: self.source == "wrangler" ? "Manually deployed" : (annotations["workers/triggered_by"] ?? "Deployed")
+            commitMessage: annotations?["workers/message"]
+                ?? (self.source == "wrangler" ? "Manually deployed" : (annotations?["workers/triggered_by"] ?? "Deployed"))
         )
     }
 }
@@ -261,7 +331,8 @@ extension PagesDeployment {
         
         switch rawStatus {
         case "success":
-            status = .success
+            // Each stage reports its own success; only the last one means it's live.
+            status = self.latest_stage.name == "deploy" ? .success : .inProgress
         case "failure", "failed":
             status = .failure
         case "active", "building", "in_progress", "deploying":
@@ -284,7 +355,8 @@ extension PagesDeployment {
             deploymentId: self.id,
             commitHash: self.deployment_trigger.metadata?.commit_hash,
             branch: self.deployment_trigger.metadata?.branch,
-            commitMessage: self.deployment_trigger.metadata?.commit_message
+            commitMessage: self.deployment_trigger.metadata?.commit_message,
+            isRepositoryBuild: self.deployment_trigger.type != "ad_hoc"
         )
     }
 }
